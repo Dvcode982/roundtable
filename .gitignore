@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+*.egg
+
+# Node / Vite
+node_modules/
+frontend/dist/
+
+# IDE
+.vscode/
+.idea/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data
+group-chat/debug.log
+group-chat/conversation_logs/
+group-chat/reports/
+group-chat/.pytest_cache/
+
+# OS
+.DS_Store
+Thumbs.db

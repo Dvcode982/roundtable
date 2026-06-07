@@ -1,0 +1,277 @@
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+
+from config import list_characters
+from debug_log import log as debug_log
+from llm_client import ModelConnectionError, generate_chat_completion, stream_chat_completion
+from models import ModelConfig, StartChatRequest
+from orchestrator import GroupChatOrchestrator, ROUND_PROMPTS
+from response_validator import ResponseValidationError, parse_character_response
+
+# 角色 Agent 协议文本（加载一次，全局复用）
+_PROTOCOL_PATH = Path(__file__).parent / "character-agent-protocol.md"
+_AGENT_PROTOCOL = _PROTOCOL_PATH.read_text(encoding="utf-8") if _PROTOCOL_PATH.exists() else ""
+
+
+@dataclass
+class SessionRuntime:
+    session_id: str
+    orchestrator: GroupChatOrchestrator
+    model_config: ModelConfig | None
+    selected_mental_models: dict[str, list[str]] = field(default_factory=dict)
+    status: str = "setup"
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    extension_rounds: int = 0
+
+
+active_sessions: dict[str, SessionRuntime] = {}
+
+
+def validate_start_request(request: StartChatRequest) -> None:
+    if not request.topic.strip():
+        raise ValueError("主题不能为空")
+    if len(request.characters) < 2:
+        raise ValueError("至少选择 2 个角色")
+    if request.max_rounds != 5:
+        raise ValueError("核心版本基础讨论固定为 5 轮")
+
+
+def create_session(request: StartChatRequest) -> SessionRuntime:
+    validate_start_request(request)
+    session_id = str(uuid4())
+    orchestrator = GroupChatOrchestrator(topic=request.topic.strip(), characters=request.characters)
+    orchestrator.state.max_rounds = request.max_rounds
+    if not orchestrator.setup():
+        available = [c.name for c in list_characters()]
+        raise ValueError(f"部分角色无效。可用角色: {available}")
+    runtime = SessionRuntime(
+        session_id=session_id,
+        orchestrator=orchestrator,
+        model_config=request.runtime_model_config,
+        selected_mental_models=request.selected_mental_models,
+    )
+    active_sessions[session_id] = runtime
+    return runtime
+
+
+def get_runtime(session_id: str) -> SessionRuntime:
+    runtime = active_sessions.get(session_id)
+    if not runtime:
+        raise KeyError("会话不存在或已过期")
+    return runtime
+
+
+def speech_to_dict(speech) -> dict:
+    return {
+        "round": speech.round_num,
+        "speaker": speech.speaker,
+        "content": speech.content,
+        "timestamp": speech.timestamp,
+    }
+
+
+def runtime_status(runtime: SessionRuntime) -> dict:
+    orch = runtime.orchestrator
+    converged, _ = orch.check_convergence()
+    return {
+        "session_id": runtime.session_id,
+        "topic": orch.state.topic,
+        "characters": orch.state.characters,
+        "speaking_order": orch.speaking_order,
+        "current_round": orch.state.rounds_completed,
+        "max_rounds": orch.state.max_rounds,
+        "status": "converged" if converged else runtime.status,
+        "speeches": [speech_to_dict(s) for s in orch.state.speeches],
+        "speeches_count": len(orch.state.speeches),
+        "created_at": runtime.created_at,
+        "updated_at": runtime.updated_at,
+    }
+
+
+def sse_event(event: dict) -> str:
+    return "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+
+
+def build_system_message(runtime: SessionRuntime, speaker: str, round_num: int) -> str:
+    char = runtime.orchestrator.characters.get(speaker)
+    skill_text = ''
+    if char and char.skill_path.exists():
+        try:
+            skill_text = char.skill_path.read_text(encoding='utf-8').strip()
+        except Exception:
+            pass
+    protocol_block = (
+        f"以下是你的角色发言协议（请遵循）：\n\n{_AGENT_PROTOCOL}\n\n---\n\n"
+    ) if _AGENT_PROTOCOL else ''
+    skill_block = (
+        f"以下是你的角色设定文件（SKILL.md），它完整定义了你的身份、思维习惯、表达风格和行为边界：\n\n{skill_text}\n\n"
+    ) if skill_text else ''
+    dna_block = ""
+    if char and char.style_brief:
+        dna_block = f"你的表达风格：{char.style_brief}\n\n"
+    return (
+        f"{skill_block}"
+        f"{protocol_block}"
+        f"你是 {speaker}。你正在参与一场群聊讨论，主题是「{runtime.orchestrator.state.topic}」。"
+        f"这是第 {round_num} 轮。\n\n"
+        f"{dna_block}"
+        "【输出要求】只返回 JSON（content），不要输出任何其他内容。"
+    )
+
+
+async def _run_pending_research(runtime: SessionRuntime) -> str | None:
+    """调研请求已移至主持 Agent 统一管理，角色 Agent 不再单独发起调研。"""
+    return None
+
+
+async def _maybe_supplement(
+    runtime: SessionRuntime,
+    speaker: str,
+    speech_content: str,
+    round_num: int,
+) -> dict | None:
+    """Rounds 2-5：如果有角色被点名，给一次简短补充回应机会。"""
+    if round_num < 2:
+        return None
+    orch = runtime.orchestrator
+    # 检查发言是否提到了其他角色
+    targets = [n for n in orch.speaking_order if n != speaker and n in speech_content]
+    if not targets:
+        return None
+    target = targets[0]
+    supplement_prompt = orch.build_supplement_prompt(target, speaker, speech_content[:200])
+    try:
+        raw = await generate_chat_completion(
+            runtime.model_config,
+            supplement_prompt,
+            build_system_message(runtime, target, round_num),
+        )
+        parsed = parse_character_response(raw)
+        # ===== DEBUG: 补充回应 =====
+        debug_log("补充回应 - {} -> {}".format(speaker, target),
+                  parsed.content[:100] if parsed.content else "(空)")
+        if parsed.content.strip():
+            orch.handle_response(round_num, target, parsed.model_dump())
+            return speech_to_dict(orch.state.speeches[-1])
+    except Exception:
+        pass
+    return None
+
+
+async def generate_next_round(runtime: SessionRuntime, model_config: ModelConfig | None = None) -> dict:
+    if model_config and model_config.api_key and model_config.model_id:
+        runtime.model_config = model_config
+    orch = runtime.orchestrator
+    next_round = orch.state.rounds_completed + 1
+    if next_round > orch.state.max_rounds:
+        return {"status": "max_rounds_reached", "round": orch.state.rounds_completed, "new_speeches": []}
+    new_speeches = []
+    errors = []
+    runtime.status = "running"
+    for index, speaker in enumerate(orch.speaking_order, 1):
+        prompt = orch.build_prompt(next_round, index)
+        parsed = None
+        try:
+            raw = await generate_chat_completion(runtime.model_config, prompt, build_system_message(runtime, speaker, next_round))
+            parsed = parse_character_response(raw)
+            # ===== DEBUG: 记录解析后的结构化响应 =====
+            debug_log("解析后响应 - {} Round {}".format(speaker, next_round),
+                      "content ({:d} chars): {}".format(
+                          len(parsed.content), parsed.content[:200]))
+            orch.handle_response(next_round, speaker, parsed.model_dump())
+            new_speeches.append(speech_to_dict(orch.state.speeches[-1]))
+        except (ModelConnectionError, ResponseValidationError) as exc:
+            errors.append({"speaker": speaker, "error": str(exc)})
+        # 补充回应（Rounds 2-5）
+        if parsed:
+            supplement = await _maybe_supplement(runtime, speaker, parsed.content, next_round)
+            if supplement:
+                supplement["is_supplement"] = True
+                new_speeches.append(supplement)
+    orch.state.rounds_completed = next_round
+    runtime.updated_at = datetime.now().isoformat()
+    if next_round >= orch.state.max_rounds:
+        try:
+            orch.save_log()
+        except Exception:
+            pass
+    converged, reason = orch.check_convergence()
+    if converged:
+        runtime.status = "converged"
+    return {"round": next_round, "new_speeches": new_speeches, "errors": errors, "converged": converged, "convergence_reason": reason if converged else ""}
+
+
+async def stream_session(runtime: SessionRuntime, model_config: ModelConfig | None = None) -> AsyncIterator[str]:
+    if model_config and model_config.api_key and model_config.model_id:
+        runtime.model_config = model_config
+    orch = runtime.orchestrator
+    next_round = orch.state.rounds_completed + 1
+    if next_round > orch.state.max_rounds:
+        yield sse_event({"type": "session_converged", "session_id": runtime.session_id, "reason": "达到最大轮数"})
+        return
+    runtime.status = "running"
+    yield sse_event({"type": "round_started", "session_id": runtime.session_id, "round": next_round, "title": ROUND_PROMPTS[next_round]["title"]})
+    for index, speaker in enumerate(orch.speaking_order, 1):
+        yield sse_event({"type": "speaker_started", "session_id": runtime.session_id, "round": next_round, "speaker": speaker})
+        for stage in ["正在读取角色 Skill", "正在分析前序发言", "正在调用心智模型", "正在生成发言"]:
+            yield sse_event({"type": "thinking", "session_id": runtime.session_id, "speaker": speaker, "stage": stage})
+        prompt = orch.build_prompt(next_round, index)
+        buffer = ""
+        try:
+            async for token_type, token in stream_chat_completion(runtime.model_config, prompt, build_system_message(runtime, speaker, next_round)):
+                if token_type == "thinking":
+                    yield sse_event({"type": "thinking_token", "session_id": runtime.session_id, "speaker": speaker, "content": token})
+                else:
+                    buffer += token
+                    yield sse_event({"type": "token", "session_id": runtime.session_id, "speaker": speaker, "content": token})
+            parsed = parse_character_response(buffer)
+            # ===== DEBUG: 记录流式完成后解析结果 =====
+            debug_log("流式完成 - {} Round {}".format(speaker, next_round),
+                      "原始返回 ({:d} chars):\n{}\n\n解析后: content={:d}chars".format(
+                          len(buffer), buffer[:500], len(parsed.content)))
+            orch.handle_response(next_round, speaker, parsed.model_dump())
+            speech = speech_to_dict(orch.state.speeches[-1])
+            yield sse_event({"type": "speech_completed", "session_id": runtime.session_id, "speech": speech})
+        except (ModelConnectionError, ResponseValidationError) as exc:
+            yield sse_event({"type": "error", "session_id": runtime.session_id, "speaker": speaker, "message": str(exc), "retryable": True})
+    orch.state.rounds_completed = next_round
+    runtime.updated_at = datetime.now().isoformat()
+    if next_round >= orch.state.max_rounds:
+        try:
+            orch.save_log()
+        except Exception:
+            pass
+    yield sse_event({"type": "round_completed", "session_id": runtime.session_id, "round": next_round})
+    converged, reason = orch.check_convergence()
+    if converged:
+        runtime.status = "converged"
+        yield sse_event({"type": "session_converged", "session_id": runtime.session_id, "reason": reason})
+
+
+async def append_question_to_session(runtime: SessionRuntime, question: str, target_characters: list[str]) -> dict:
+    if not question.strip():
+        raise ValueError("追加问题不能为空")
+    runtime.extension_rounds += 1
+    round_label = f"E{runtime.extension_rounds}"
+    runtime.orchestrator.state.key_insights.append(f"追加问题 {round_label}: {question.strip()}")
+    runtime.updated_at = datetime.now().isoformat()
+    return {"status": "appended", "round_label": round_label, "question": question.strip(), "target_characters": target_characters}
+
+
+async def add_characters_to_session(runtime: SessionRuntime, characters: list[str]) -> dict:
+    if not characters:
+        raise ValueError("新增角色不能为空")
+    added = []
+    for name in characters:
+        if name not in runtime.orchestrator.state.characters:
+            runtime.orchestrator.state.characters.append(name)
+            added.append(name)
+    if added:
+        runtime.orchestrator.setup()
+    runtime.updated_at = datetime.now().isoformat()
+    return {"status": "characters_added", "characters": added, "speaking_order": runtime.orchestrator.speaking_order}
