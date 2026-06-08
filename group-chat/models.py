@@ -37,28 +37,3 @@ class AddCharactersRequest(BaseModel):
 
 class NextRoundRequest(BaseModel):
     runtime_model_config: ModelConfig | None = Field(default=None, alias="model_config")
-
-
-class DistillRequest(BaseModel):
-    name: str
-    english_name: str = ""
-    description: str = ""
-    domains: list[str] = Field(default_factory=list)
-    content: str
-
-
-class ErrorPayload(BaseModel):
-    code: str
-    message: str
-    detail: str = ""
-    retryable: bool = False
-
-
-class ApiErrorResponse(BaseModel):
-    error: ErrorPayload
-
-
-class StreamEvent(BaseModel):
-    type: str
-    session_id: str
-    payload: dict[str, Any] = Field(default_factory=dict)

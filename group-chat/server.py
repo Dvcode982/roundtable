@@ -110,25 +110,8 @@ async def get_character_detail(name: str):
 # 话题预设 API
 # ============================================================
 
-@app.get("/api/topics/presets")
-async def get_topic_presets():
-    """获取预设话题分类"""
-    from config import TOPIC_PRESETS
-    return {
-        "presets": [
-            {
-                "category": cat,
-                "description": info["description"],
-                "characters": info["characters"],
-                "default_rounds": info["rounds"],
-            }
-            for cat, info in TOPIC_PRESETS.items()
-        ]
-    }
-
-
 # ============================================================
-# 历史记录 API
+# 历史对话日志与报告
 # ============================================================
 
 @app.get("/api/conversations")
@@ -585,13 +568,29 @@ async def distill_character(request: dict):
         raise HTTPException(status_code=400, detail=f"蒸馏失败: {str(e)}")
 
     # 验证结构
-    from skill_validator import validate_skill_content, SkillValidationError
-    try:
-        validate_skill_content(skill_content)
-    except SkillValidationError as e:
+    # ---- 内联 skill_validator.py ----
+    REQUIRED_SECTIONS = [
+        ("身份", r"##\s*身份"),
+        ("核心心智模型", r"##\s*核心心智模型"),
+        ("决策启发式", r"##\s*决策启发式"),
+        ("表达 DNA", r"##\s*表达\s*DNA"),
+        ("标志性故事", r"##\s*标志性故事"),
+        ("诚实边界", r"##\s*诚实边界"),
+        ("反模式", r"##\s*反模式"),
+        ("内在张力", r"##\s*内在张力"),
+        ("参考资料", r"##\s*参考资料"),
+    ]
+
+    class SkillValidationError(Exception):
+        def __init__(self, missing: list[str]):
+            self.missing = missing
+            super().__init__(f"SKILL.md 缺少必需章节: {', '.join(missing)}")
+
+    missing = [name for name, pattern in REQUIRED_SECTIONS if not re.search(pattern, skill_content)]
+    if missing:
         return {
             "ok": False,
-            "message": f"生成的 SKILL.md 缺少必需章节: {', '.join(e.missing)}",
+            "message": f"生成的 SKILL.md 缺少必需章节: {', '.join(missing)}",
             "content": skill_content,
         }
 

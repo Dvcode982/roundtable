@@ -65,11 +65,6 @@ export async function fetchCharacterDetail(name) {
   return request(`/api/characters/${encodeURIComponent(name)}`)
 }
 
-/** 获取预设话题 */
-export async function fetchTopicPresets() {
-  return request('/api/topics/presets')
-}
-
 /** 获取历史对话列表 */
 export async function fetchConversations() {
   return request('/api/conversations')

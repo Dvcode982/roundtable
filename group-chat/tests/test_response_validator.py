@@ -1,6 +1,6 @@
 import pytest
 
-from response_validator import ResponseValidationError, parse_character_response
+from session_service import ResponseValidationError, parse_character_response
 
 
 def test_parse_valid_character_response_from_dict():

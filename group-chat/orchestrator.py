@@ -21,12 +21,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from config import (
     get_character, list_characters, auto_select_first_speaker,
-    Character, PROJECT_ROOT, SKILLS_DIR,
+    Character,
 )
-from research_agent import (
-    ResearchTask, should_approve_research, decompose_question,
-    build_search_queries, format_research_result, build_research_announcement,
-)
+from research_agent import build_research_announcement
 
 
 # ============================================================
@@ -59,6 +56,8 @@ class ConversationState:
     consensus_statement: str = ""
     key_disagreements: list[str] = field(default_factory=list)
     key_insights: list[str] = field(default_factory=list)
+    round_summaries: list[str] = field(default_factory=list)
+    host_summary: str = ""
     research_result_announcement: str = ""
 
 
@@ -130,6 +129,7 @@ ROUND_PROMPTS = {
             "1. \u7528\u7b2c\u4e00\u4eba\u79f0\u201c\u6211\u201d\u53d1\u8a00\u3002",
             "2. \u7b26\u5408\u4f60\u7684\u89d2\u8272\u6027\u683c\u4e0e\u8868\u8fbe\u98ce\u683c\u3002",
             "3. \u4e0d\u8bf4\u65e0\u610f\u4e49\u7684\u5957\u8bdd\u3002",
+            "4. \u8bf7\u5c1d\u8bd5\u7efc\u5408\u5df2\u6709\u7684\u4e0d\u540c\u89c2\u70b9\u2014\u2014\u5982\u679c\u524d\u9762\u5b58\u5728\u5bf9\u7acb\u7acb\u573a\uff0c\u5c1d\u8bd5\u627e\u5230\u4e00\u4e2a\u66f4\u9ad8\u7ef4\u5ea6\u7684\u6846\u67b6\u628a\u53cc\u65b9\u7edf\u4e00\u8d77\u6765\u3002\u8fd9\u4e0d\u662f\u8c03\u548c\uff0c\u662f\u5347\u7ef4\u3002",
         ],
     },
     5: {
@@ -166,16 +166,6 @@ SPEAKER_SPECIFIC_RULES = {
         "禁止简单说\"我还有一个角度\"。"
     ),
 }
-
-
-def _format_all_speeches(speeches: list[Speech]) -> str:
-    """格式化所有历史发言，标注发言人以便引用"""
-    if not speeches:
-        return "（暂无）"
-    lines = []
-    for s in speeches:
-        lines.append(f"**{s.speaker}** (Round {s.round_num}): {s.content}")
-    return "\n\n".join(lines)
 
 
 def _format_current_round(speeches: list[Speech], round_num: int) -> str:
@@ -321,6 +311,11 @@ class GroupChatOrchestrator:
 
         prompt = f"[Context]\n{context_text}"
 
+        # 注入前序轮次摘要（如果有）
+        if self.state.round_summaries and round_num > 1:
+            recent = [s for s in self.state.round_summaries[-3:]]
+            prompt += "\n\n[讨论进展]\n" + "\n".join(f"- {s}" for s in recent)
+
         if self.state.research_result_announcement:
             prompt += f"\n{self.state.research_result_announcement}"
 
@@ -372,50 +367,36 @@ class GroupChatOrchestrator:
         """格式化一次发言为可显示文本"""
         return f"**{speaker}**：{content}"
 
-    def handle_research_request(
-        self, requester: str, research_request: dict
-    ) -> tuple[bool, str]:
-        """
-        处理调研请求。返回 (是否执行, 结果信息)。
+    # ---- Prompt 构建: 轮次摘要 ----
 
-        调用 research_agent.py 完成审批 + 拆维 + 构建搜索 queries。
-        """
-        question = research_request.get("question", "")
-        context = research_request.get("context", "")
-
-        task = ResearchTask(
-            id=f"research_{self.state.rounds_completed}_{requester}",
-            requester=requester,
-            question=question,
-            context=context,
-            dimensions=[],
+    def build_round_summary_prompt(self, round_num: int) -> str:
+        """构建本轮摘要的 prompt（由主持 Agent 调用 LLM 生成）"""
+        speeches = [s for s in self.state.speeches if s.round_num == round_num]
+        history = "\n".join(f"{s.speaker}：{s.content}" for s in speeches)
+        return (
+            f"你是一个讨论摘要器。请用 2-3 句话总结下面这轮讨论的核心内容。"
+            f"只总结，不评价。\n\n{history}\n\n"
+            f"总结（2-3 句话，直接输出，不要JSON）："
         )
-        approved, reason = should_approve_research(task, self.state.topic)
-        if not approved:
-            return False, reason
 
-        char = self.characters.get(requester)
-        domains = char.domains if char else []
-        task.dimensions = decompose_question(question, domains)
-        queries = build_search_queries(question, task.dimensions)
-        return True, json.dumps({
-            "task_id": task.id,
-            "dimensions": task.dimensions,
-            "queries": queries,
-            "question": question,
-            "context": context,
-        }, ensure_ascii=False, indent=2)
-
-    def record_research_result(self, task_id: str, requester: str, results: dict):
-        """记录调研结果并生成公告"""
-        task = ResearchTask(
-            id=task_id, requester=requester, question="", context="",
-            dimensions=[], status="done", results=results,
+    def build_host_summary_prompt(self) -> str:
+        """构建最终主持总结的 prompt"""
+        all_speeches = "\n\n".join(
+            f"[Round {s.round_num}] {s.speaker}：{s.content}"
+            for s in self.state.speeches
         )
-        self.state.research_result_announcement = build_research_announcement(task)
-        self.state.research_requests.append({
-            "task_id": task_id, "requester": requester, "results": results,
-        })
+        summaries = "\n".join(self.state.round_summaries)
+        return (
+            f"你是讨论主持人。请基于以下完整群聊记录，输出结构化共识：\n\n"
+            f"## 讨论主题\n{self.state.topic}\n\n"
+            f"## 各轮摘要\n{summaries}\n\n"
+            f"## 完整发言记录\n{all_speeches}\n\n"
+            f"请输出（markdown格式，不要JSON）：\n"
+            f"### 核心结论\n（1-2句）\n\n"
+            f"### 共识要点\n1. ...\n\n"
+            f"### 根本分歧\n1. ...\n\n"
+            f"### 可执行建议\n1. ..."
+        )
 
     # ---- 收敛检测 ----
 
@@ -534,16 +515,22 @@ class GroupChatOrchestrator:
         now = datetime.now()
         s = self.state
 
+        # 主持总结
+        summary_section = s.host_summary if s.host_summary else "讨论未达成共识。"
+
+        # 各轮摘要
+        round_summary_lines = ""
+        for i, rs in enumerate(s.round_summaries, 1):
+            round_summary_lines += f"- **Round {i}**：{rs}\n"
+
+        insights_lines = "\n".join(
+            f"{i}. {ins}" for i, ins in enumerate(s.key_insights, 1)
+        ) if s.key_insights else "无"
+
         extension_section = ""
         extension_questions = [ins for ins in s.key_insights if ins.startswith("追加问题")]
         if extension_questions:
             extension_section = "\n## 追加讨论\n\n" + "\n".join(f"- {q}" for q in extension_questions) + "\n\n"
-
-        insights = "\n".join(
-            f"{i}. {ins}" for i, ins in enumerate(s.key_insights, 1)
-        ) if s.key_insights else "无"
-
-        consensus_section = s.consensus_statement if s.consensus_statement else "讨论未达成共识。"
 
         return (
             f"# 群聊报告：{s.topic}\n\n"
@@ -552,9 +539,10 @@ class GroupChatOrchestrator:
             f"| 参与人物 | {', '.join(s.characters)} |\n"
             f"| 讨论轮次 | {s.rounds_completed} 轮 |\n"
             f"| 生成时间 | {now.strftime('%Y-%m-%d %H:%M')} |\n\n---\n\n"
-            f"## 共识结论\n\n{consensus_section}\n\n---\n\n"
+            f"## 主持总结\n\n{summary_section}\n\n---\n\n"
+            f"## 各轮摘要\n\n{round_summary_lines}\n\n---\n\n"
             f"{extension_section}"
-            f"## 关键洞见\n\n{insights}\n\n---\n\n"
+            f"## 关键洞见\n\n{insights_lines}\n\n---\n\n"
             f"## 附录：完整对话记录\n\n详见 `{log_rel_path}`\n\n---\n\n"
             f"> 本报告由 [女娲群聊系统](https://github.com/alchaincyf/nuwa-skill/group-chat) 自动生成\n"
         )
@@ -573,15 +561,6 @@ class GroupChatOrchestrator:
             + "\n".join(f"- {d}" for d in s.key_disagreements)
             + f"\n{'='*40}\n"
         )
-
-    @property
-    def character_skill_paths(self) -> dict[str, Path]:
-        """{角色名: SKILL.md 路径}"""
-        return {
-            name: SKILLS_DIR / char.skill_dir / "SKILL.md"
-            for name, char in self.characters.items()
-        }
-
 
 # ============================================================
 # CLI

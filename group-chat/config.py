@@ -248,87 +248,6 @@ def _discover_characters() -> dict[str, Character]:
 _CHARACTER_REGISTRY: dict[str, Character] = _discover_characters()
 
 # ============================================================
-# 话题分类 → 默认推荐人物组合
-# ============================================================
-
-TOPIC_PRESETS = {
-    "产品决策": {
-        "characters": ["乔布斯", "张一鸣", "马化腾"],
-        "description": "产品该做什么/不该做什么、设计方向、功能取舍",
-        "rounds": 5,
-    },
-    "商业战略": {
-        "characters": ["芒格", "马斯克", "马化腾"],
-        "description": "商业模式、市场进入/退出、竞争策略",
-        "rounds": 5,
-    },
-    "创业决策": {
-        "characters": ["Naval", "Paul Graham", "芒格"],
-        "description": "该不该创业、方向选择、合伙人问题",
-        "rounds": 3,
-    },
-    "技术路线": {
-        "characters": ["马斯克", "张一鸣", "Ilya Sutskever"],
-        "description": "技术方案选择、工程架构、研究投入",
-        "rounds": 5,
-    },
-    "AI战略": {
-        "characters": ["Ilya Sutskever", "Karpathy", "张一鸣"],
-        "description": "AI方向选择、模型策略、投入节奏",
-        "rounds": 5,
-    },
-    "投资决策": {
-        "characters": ["芒格", "塔勒布", "Naval"],
-        "description": "资产配置、风险评估、投资哲学",
-        "rounds": 5,
-    },
-    "人生选择": {
-        "characters": ["Naval", "费曼", "Paul Graham"],
-        "description": "职业规划、人生方向、价值观困惑",
-        "rounds": 3,
-    },
-    "风险管理": {
-        "characters": ["塔勒布", "芒格", "马斯克"],
-        "description": "风险评估、危机预案、反脆弱设计",
-        "rounds": 5,
-    },
-    "组织管理": {
-        "characters": ["张一鸣", "马化腾", "乔布斯"],
-        "description": "组织设计、人才策略、文化构建",
-        "rounds": 5,
-    },
-    "谈判博弈": {
-        "characters": ["特朗普", "芒格", "Naval"],
-        "description": "博弈策略、谈判技巧、权力分析",
-        "rounds": 3,
-    },
-}
-
-# ============================================================
-# 讨论规则配置
-# ============================================================
-
-@dataclass
-class DiscussionConfig:
-    """一次群聊的配置参数"""
-    topic: str                          # 讨论主题
-    characters: list[str]               # 参与人物名列表
-    mode: str = "standard"              # quick(3轮) / standard(5轮) / deep(10轮)
-    max_rounds: int = 5                 # 最大轮数
-    max_speech_length: int = 200        # 每轮每人最大字数
-    allow_research: bool = True         # 是否允许调研请求
-    research_timeout: int = 60          # 调研超时(秒)
-    require_consensus: bool = False     # 是否需要达成共识才结束
-    first_speaker: Optional[str] = None # 指定第一个发言者(默认自动选择)
-
-    def __post_init__(self):
-        if self.mode == "quick":
-            self.max_rounds = 3
-        elif self.mode == "deep":
-            self.max_rounds = 10
-            self.require_consensus = True
-
-# ============================================================
 # 辅助函数
 # ============================================================
 
@@ -340,11 +259,6 @@ def get_character(name: str) -> Optional[Character]:
 def list_characters() -> list[Character]:
     """列出所有可用的人物Skill"""
     return list(_CHARACTER_REGISTRY.values())
-
-
-def get_preset(topic_type: str) -> Optional[dict]:
-    """根据话题类型获取预设组合"""
-    return TOPIC_PRESETS.get(topic_type)
 
 
 def auto_select_first_speaker(topic: str, characters: list[str]) -> str:

@@ -13,10 +13,6 @@ def mask_secret(value: str) -> str:
     return f"{value[:3]}***{value[-4:]}"
 
 
-def contains_secret_text(text: str, secret: str) -> bool:
-    return bool(secret and secret in text)
-
-
 def validate_safe_id(value: str) -> str:
     if not value or not SAFE_ID_RE.match(value):
         raise ValueError("非法文件标识")

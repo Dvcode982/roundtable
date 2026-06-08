@@ -24,8 +24,6 @@ const state = reactive({
   conversationsLoaded: false,
   reports: [],
   reportsLoaded: false,
-  topicPresets: [],
-  presetsLoaded: false,
   sessionId: null,
   topic: '',
   reportContent: '',
@@ -158,7 +156,7 @@ async function initData() {
     try { Object.assign(state.modelConfig, JSON.parse(savedConfig), { apiKey: '' }) }
     catch { localStorage.removeItem('roundtable_model_config') }
   }
-  await Promise.all([loadCharacters(), loadConversations(), loadReports(), loadTopicPresets()])
+  await Promise.all([loadCharacters(), loadConversations(), loadReports()])
 }
 
 /* ---- model config ---- */
@@ -549,7 +547,7 @@ export function useChat() {
     roleColorMap,
     roleNameMap,
     chosenSet,
-    loadCharacters, loadConversations, loadReports, loadTopicPresets, initData,
+    loadCharacters, loadConversations, loadReports, initData,
     testCurrentModelConfig, startNewSession, loadHistoricalConversation,
     triggerNextRound, startStreamingRound, closeStream,
     appendQuestion, addSelectedCharacters, endSession, openReport,

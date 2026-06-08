@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -10,7 +11,46 @@ from debug_log import log as debug_log
 from llm_client import ModelConnectionError, generate_chat_completion, stream_chat_completion
 from models import ModelConfig, StartChatRequest
 from orchestrator import GroupChatOrchestrator, ROUND_PROMPTS
-from response_validator import ResponseValidationError, parse_character_response
+from pydantic import BaseModel, ValidationError
+
+# ============================================================
+# 角色发言解析（原 response_validator.py）
+# ============================================================
+
+class CharacterResponse(BaseModel):
+    content: str
+
+
+class ResponseValidationError(Exception):
+    pass
+
+
+def parse_character_response(raw: str | dict) -> CharacterResponse:
+    if isinstance(raw, str):
+        try:
+            m = re.search(r'```(?:json)?\s*\n?(.*?)\n?```', raw, re.DOTALL)
+            if m:
+                raw = m.group(1).strip()
+            start = raw.find('{')
+            end = raw.rfind('}')
+            if start != -1 and end > start:
+                raw = raw[start:end + 1]
+            data = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            data = {"content": raw.strip()}
+    else:
+        data = raw
+
+    try:
+        parsed = CharacterResponse.model_validate(data)
+    except ValidationError as exc:
+        raise ResponseValidationError(str(exc)) from exc
+
+    if not parsed.content.strip():
+        raise ResponseValidationError("content 不能为空")
+    return parsed
+
+# ============================================================
 
 # 角色 Agent 协议文本（加载一次，全局复用）
 _PROTOCOL_PATH = Path(__file__).parent / "character-agent-protocol.md"
@@ -37,8 +77,6 @@ def validate_start_request(request: StartChatRequest) -> None:
         raise ValueError("主题不能为空")
     if len(request.characters) < 2:
         raise ValueError("至少选择 2 个角色")
-    if request.max_rounds != 5:
-        raise ValueError("核心版本基础讨论固定为 5 轮")
 
 
 def create_session(request: StartChatRequest) -> SessionRuntime:
@@ -105,28 +143,48 @@ def build_system_message(runtime: SessionRuntime, speaker: str, round_num: int) 
             skill_text = char.skill_path.read_text(encoding='utf-8').strip()
         except Exception:
             pass
-    protocol_block = (
-        f"以下是你的角色发言协议（请遵循）：\n\n{_AGENT_PROTOCOL}\n\n---\n\n"
-    ) if _AGENT_PROTOCOL else ''
-    skill_block = (
-        f"以下是你的角色设定文件（SKILL.md），它完整定义了你的身份、思维习惯、表达风格和行为边界：\n\n{skill_text}\n\n"
-    ) if skill_text else ''
-    dna_block = ""
-    if char and char.style_brief:
-        dna_block = f"你的表达风格：{char.style_brief}\n\n"
+    protocol_block = _AGENT_PROTOCOL
+    dna_hint = f"你的表达风格：{char.style_brief}" if char and char.style_brief else ""
+
     return (
-        f"{skill_block}"
-        f"{protocol_block}"
+        # Layer 1: 身份 + 上下文（开头，设定角色）
         f"你是 {speaker}。你正在参与一场群聊讨论，主题是「{runtime.orchestrator.state.topic}」。"
-        f"这是第 {round_num} 轮。\n\n"
-        f"{dna_block}"
-        "【输出要求】只返回 JSON（content），不要输出任何其他内容。"
+        f"这是第 {round_num} 轮。\n"
+        f"{dna_hint}\n\n"
+        # Layer 2: 参考材料（中间，较长但非关键）
+        f"---\n\n"
+        f"{protocol_block}\n\n"
+        f"---\n\n"
+        f"{skill_text}\n\n"
+        # Layer 3: 输出要求（结尾，注意力最高点，必须遵守）
+        f"【输出要求】只返回以下 JSON，不要添加任何其他内容：\n"
+        f'{{"content": "你的发言内容"}}'
     )
 
 
-async def _run_pending_research(runtime: SessionRuntime) -> str | None:
-    """调研请求已移至主持 Agent 统一管理，角色 Agent 不再单独发起调研。"""
-    return None
+async def _generate_round_summary(runtime: SessionRuntime, round_num: int):
+    """生成一轮讨论的摘要，存入 orchestrator 状态。"""
+    orch = runtime.orchestrator
+    try:
+        prompt = orch.build_round_summary_prompt(round_num)
+        raw = await generate_chat_completion(runtime.model_config, prompt)
+        summary = raw.strip()
+        if summary:
+            orch.state.round_summaries.append(summary)
+    except Exception:
+        pass
+
+
+async def _generate_host_summary(runtime: SessionRuntime):
+    """生成最终主持总结，存入 orchestrator 状态。"""
+    orch = runtime.orchestrator
+    try:
+        prompt = orch.build_host_summary_prompt()
+        raw = await generate_chat_completion(runtime.model_config, prompt)
+        if raw.strip():
+            orch.state.host_summary = raw.strip()
+    except Exception:
+        pass
 
 
 async def _maybe_supplement(
@@ -221,19 +279,26 @@ async def stream_session(runtime: SessionRuntime, model_config: ModelConfig | No
         for stage in ["正在读取角色 Skill", "正在分析前序发言", "正在调用心智模型", "正在生成发言"]:
             yield sse_event({"type": "thinking", "session_id": runtime.session_id, "speaker": speaker, "stage": stage})
         prompt = orch.build_prompt(next_round, index)
-        buffer = ""
+        raw_buffer = ""
+        json_stripped = False
         try:
             async for token_type, token in stream_chat_completion(runtime.model_config, prompt, build_system_message(runtime, speaker, next_round)):
                 if token_type == "thinking":
                     yield sse_event({"type": "thinking_token", "session_id": runtime.session_id, "speaker": speaker, "content": token})
                 else:
-                    buffer += token
-                    yield sse_event({"type": "token", "session_id": runtime.session_id, "speaker": speaker, "content": token})
-            parsed = parse_character_response(buffer)
+                    raw_buffer += token
+                    # 流式输出时剥离 JSON 包装 {"content":" ... "}，前端只看到纯文本
+                    display = token
+                    if not json_stripped and len(raw_buffer) >= 13 and raw_buffer.startswith('{"content":"'):
+                        json_stripped = True
+                        display = raw_buffer[12:]  # 跳过前缀，从内容开始
+                    if display:
+                        yield sse_event({"type": "token", "session_id": runtime.session_id, "speaker": speaker, "content": display})
+            parsed = parse_character_response(raw_buffer)
             # ===== DEBUG: 记录流式完成后解析结果 =====
             debug_log("流式完成 - {} Round {}".format(speaker, next_round),
                       "原始返回 ({:d} chars):\n{}\n\n解析后: content={:d}chars".format(
-                          len(buffer), buffer[:500], len(parsed.content)))
+                          len(raw_buffer), raw_buffer[:500], len(parsed.content)))
             orch.handle_response(next_round, speaker, parsed.model_dump())
             speech = speech_to_dict(orch.state.speeches[-1])
             yield sse_event({"type": "speech_completed", "session_id": runtime.session_id, "speech": speech})
@@ -246,6 +311,10 @@ async def stream_session(runtime: SessionRuntime, model_config: ModelConfig | No
             orch.save_log()
         except Exception:
             pass
+    # 生成本轮摘要 + 最终主持总结
+    await _generate_round_summary(runtime, next_round)
+    if next_round >= orch.state.max_rounds:
+        await _generate_host_summary(runtime)
     yield sse_event({"type": "round_completed", "session_id": runtime.session_id, "round": next_round})
     converged, reason = orch.check_convergence()
     if converged:
