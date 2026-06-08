@@ -56,7 +56,11 @@ class ConversationState:
     consensus_statement: str = ""
     key_disagreements: list[str] = field(default_factory=list)
     key_insights: list[str] = field(default_factory=list)
-    round_summaries: list[str] = field(default_factory=list)
+    blackboard: dict = field(default_factory=lambda: {
+        "consensus": [],
+        "disagreements": [],
+        "round_abstracts": [],
+    })
     host_summary: str = ""
     research_result_announcement: str = ""
 
@@ -311,10 +315,17 @@ class GroupChatOrchestrator:
 
         prompt = f"[Context]\n{context_text}"
 
-        # 注入前序轮次摘要（如果有）
-        if self.state.round_summaries and round_num > 1:
-            recent = [s for s in self.state.round_summaries[-3:]]
-            prompt += "\n\n[讨论进展]\n" + "\n".join(f"- {s}" for s in recent)
+        # 共享白板：前序轮次的结构化共识/分歧/摘要（替代冗长历史记录）
+        bb = self.state.blackboard
+        if round_num > 1 and (bb["consensus"] or bb["disagreements"] or bb["round_abstracts"]):
+            prompt += "\n\n[Blackboard]\n"
+            if bb["consensus"]:
+                prompt += "已达成共识：\n" + "\n".join(f"- {c}" for c in bb["consensus"]) + "\n"
+            if bb["disagreements"]:
+                prompt += "核心分歧：\n" + "\n".join(f"- {d}" for d in bb["disagreements"]) + "\n"
+            if bb["round_abstracts"]:
+                prompt += "各轮摘要：\n" + "\n".join(
+                    f"Round {i+1}: {a}" for i, a in enumerate(bb["round_abstracts"]))
 
         if self.state.research_result_announcement:
             prompt += f"\n{self.state.research_result_announcement}"
@@ -370,13 +381,22 @@ class GroupChatOrchestrator:
     # ---- Prompt 构建: 轮次摘要 ----
 
     def build_round_summary_prompt(self, round_num: int) -> str:
-        """构建本轮摘要的 prompt（由主持 Agent 调用 LLM 生成）"""
+        """构建本轮摘要 + 白板更新的 prompt"""
         speeches = [s for s in self.state.speeches if s.round_num == round_num]
         history = "\n".join(f"{s.speaker}：{s.content}" for s in speeches)
+        bb = self.state.blackboard
+        prev_consensus = "\n".join(f"- {c}" for c in bb["consensus"]) if bb["consensus"] else "无"
+        prev_disagreements = "\n".join(f"- {d}" for d in bb["disagreements"]) if bb["disagreements"] else "无"
         return (
-            f"你是一个讨论摘要器。请用 2-3 句话总结下面这轮讨论的核心内容。"
-            f"只总结，不评价。\n\n{history}\n\n"
-            f"总结（2-3 句话，直接输出，不要JSON）："
+            f"你是讨论主持人。请基于本轮发言和之前的白板状态，输出更新后的白板。\n\n"
+            f"之前的白板状态：\n"
+            f"共识：\n{prev_consensus}\n"
+            f"分歧：\n{prev_disagreements}\n\n"
+            f"本轮发言：\n{history}\n\n"
+            f"输出 JSON（不要其他内容）：\n"
+            f'{{"consensus": ["新的或仍有效的共识点"], '
+            f'"disagreements": ["新的或仍在持续的分歧点"], '
+            f'"abstract": "本轮一句话摘要"}}'
         )
 
     def build_host_summary_prompt(self) -> str:
@@ -385,7 +405,10 @@ class GroupChatOrchestrator:
             f"[Round {s.round_num}] {s.speaker}：{s.content}"
             for s in self.state.speeches
         )
-        summaries = "\n".join(self.state.round_summaries)
+        summaries = "\n".join(
+                f"Round {i+1}: {a}"
+                for i, a in enumerate(self.state.blackboard.get("round_abstracts", []))
+            )
         return (
             f"你是讨论主持人。请基于以下完整群聊记录，输出结构化共识：\n\n"
             f"## 讨论主题\n{self.state.topic}\n\n"
@@ -518,10 +541,10 @@ class GroupChatOrchestrator:
         # 主持总结
         summary_section = s.host_summary if s.host_summary else "讨论未达成共识。"
 
-        # 各轮摘要
+        # 各轮摘要（来自白板）
         round_summary_lines = ""
-        for i, rs in enumerate(s.round_summaries, 1):
-            round_summary_lines += f"- **Round {i}**：{rs}\n"
+        for i, a in enumerate(s.blackboard.get("round_abstracts", []), 1):
+            round_summary_lines += f"- **Round {i}**：{a}\n"
 
         insights_lines = "\n".join(
             f"{i}. {ins}" for i, ins in enumerate(s.key_insights, 1)

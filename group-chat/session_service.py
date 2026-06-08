@@ -150,6 +150,8 @@ def build_system_message(runtime: SessionRuntime, speaker: str, round_num: int) 
         # Layer 1: 身份 + 上下文（开头，设定角色）
         f"你是 {speaker}。你正在参与一场群聊讨论，主题是「{runtime.orchestrator.state.topic}」。"
         f"这是第 {round_num} 轮。\n"
+        f"重要：你不是在模仿{speaker}的名言或语气。你是用他的思维框架——他拆解问题的独特角度、"
+        f"他做决策的底层逻辑——来思考眼前这个具体主题。不要引用名言，用思维框架得出你自己的结论。\n"
         f"{dna_hint}\n\n"
         # Layer 2: 参考材料（中间，较长但非关键）
         f"---\n\n"
@@ -163,14 +165,20 @@ def build_system_message(runtime: SessionRuntime, speaker: str, round_num: int) 
 
 
 async def _generate_round_summary(runtime: SessionRuntime, round_num: int):
-    """生成一轮讨论的摘要，存入 orchestrator 状态。"""
+    """生成一轮讨论的白板更新，存入 orchestrator 状态。"""
     orch = runtime.orchestrator
     try:
         prompt = orch.build_round_summary_prompt(round_num)
         raw = await generate_chat_completion(runtime.model_config, prompt)
-        summary = raw.strip()
-        if summary:
-            orch.state.round_summaries.append(summary)
+        # 解析 JSON 白板
+        data = json.loads(raw) if raw.strip().startswith('{') else {}
+        if isinstance(data, dict):
+            if data.get("consensus"):
+                orch.state.blackboard["consensus"] = data["consensus"]
+            if data.get("disagreements"):
+                orch.state.blackboard["disagreements"] = data["disagreements"]
+            if data.get("abstract"):
+                orch.state.blackboard["round_abstracts"].append(data["abstract"])
     except Exception:
         pass
 
